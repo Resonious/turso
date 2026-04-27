@@ -91,6 +91,8 @@ pub struct Builder {
     bootstrap_if_empty: bool,
     // Partial sync configuration (EXPERIMENTAL).
     partial_sync_config_experimental: Option<PartialSyncOpts>,
+    // Enable generated columns in the embedded engine used by the sync database.
+    enable_generated_columns: bool,
     // Encryption key (base64-encoded) for the Turso Cloud database
     remote_encryption_key: Option<String>,
     // Encryption cipher for the Turso Cloud database
@@ -108,6 +110,7 @@ impl Builder {
             long_poll_timeout: None,
             bootstrap_if_empty: true,
             partial_sync_config_experimental: None,
+            enable_generated_columns: false,
             remote_encryption_key: None,
             remote_encryption_cipher: None,
         }
@@ -150,6 +153,12 @@ impl Builder {
         self
     }
 
+    /// Enable generated columns in the local embedded engine used for sync.
+    pub fn experimental_generated_columns(mut self, gencols_enabled: bool) -> Self {
+        self.enable_generated_columns = gencols_enabled;
+        self
+    }
+
     /// Set encryption key (base64-encoded) and cipher for the Turso Cloud database.
     /// The cipher is used to calculate the correct reserved_bytes for the database.
     pub fn with_remote_encryption(
@@ -171,12 +180,24 @@ impl Builder {
         self
     }
 
+    fn build_features_string(&self) -> Option<String> {
+        let mut features = Vec::new();
+        if self.enable_generated_columns {
+            features.push("generated_columns");
+        }
+        if features.is_empty() {
+            return None;
+        }
+        Some(features.join(","))
+    }
+
     // Build the synced database object, initialize and open it.
     pub async fn build(self) -> Result<Database> {
+        let features = self.build_features_string();
         // Build core database config for the embedded engine.
         let db_config = turso_sdk_kit::rsapi::TursoDatabaseConfig {
             path: self.path.clone(),
-            experimental_features: None,
+            experimental_features: features,
             // IMPORTANT: async IO must be turned on to delegate IO to this layer.
             async_io: true,
             encryption: None,
@@ -932,6 +953,39 @@ mod tests {
                 vec![Value::Text("hello".to_string())],
                 vec![Value::Text("turso".to_string())],
                 vec![Value::Text("sync".to_string())],
+            ]
+        );
+    }
+
+    #[tokio::test]
+    pub async fn test_sync_bootstrap_with_generated_columns() {
+        let _ = tracing_subscriber::fmt::try_init();
+        let server = TursoServer::new().await.unwrap();
+        server
+            .db_sql("CREATE TABLE t(x INTEGER, y INTEGER GENERATED ALWAYS AS (x * 2) STORED)")
+            .await
+            .unwrap();
+        server
+            .db_sql("INSERT INTO t(x) VALUES (7), (11)")
+            .await
+            .unwrap();
+        let db = crate::sync::Builder::new_remote(":memory:")
+            .with_remote_url(server.db_url())
+            .experimental_generated_columns(true)
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().await.unwrap();
+        let rows = conn
+            .query("SELECT x, y FROM t ORDER BY x", ())
+            .await
+            .unwrap();
+        let all = all_rows(rows).await.unwrap();
+        assert_eq!(
+            all,
+            vec![
+                vec![Value::Integer(7), Value::Integer(14)],
+                vec![Value::Integer(11), Value::Integer(22)],
             ]
         );
     }
